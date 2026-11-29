@@ -1,0 +1,4 @@
+# Settings for the example service.
+replicas: 2
+timeout_seconds: 30
+log_level: info
