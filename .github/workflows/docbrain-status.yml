@@ -1,0 +1,50 @@
+name: docbrain status
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main, case/p5b]
+permissions:
+  contents: read
+concurrency:
+  group: docbrain-status-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  check:
+    name: docbrain status
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: docbrain status
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          # Prototype for T0b of the #995 plan, not the real job: judges the change with the public 1.6.7 CLI.
+          flags=(--fail-on broken)
+          VERSION=1.6.7
+          SHA256=0da2576c57f6dff47bfc38571199cd5db6cd256b1c796cd7e3a160b59914e954
+          bin="$RUNNER_TEMP/bin"; mkdir -p "$bin"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$bin/docbrain" "https://github.com/docbrain-ai/docbrain/releases/download/v$VERSION/docbrain-linux-amd64"
+          echo "$SHA256  $bin/docbrain" | sha256sum -c --quiet -
+          chmod +x "$bin/docbrain"
+          w="$RUNNER_TEMP/w"; git init -q "$w"; cd "$w"
+          git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "+refs/heads/$BASE_REF:refs/t" "$HEAD_SHA"
+          T=$(git rev-parse refs/t)
+          if ! tree=$(git merge-tree --write-tree --no-messages "$T" "$HEAD_SHA"); then echo "the change conflicts with $BASE_REF"; exit 3; fi
+          M=$(git -c user.name=docbrain -c user.email=docbrain@invalid commit-tree -p "$T" -p "$HEAD_SHA" -m merge "$tree")
+          echo "T=$T H=$HEAD_SHA M=$M"
+          rc=0
+          "$bin/docbrain" status --base "$T" "$M" ${flags[@]+"${flags[@]}"} --json > "$RUNNER_TEMP/report.json" || rc=$?
+          "$bin/docbrain" status --base "$T" "$M" || true
+          case $rc in 0|2|3) ;; *) rc=3 ;; esac
+          n=$(jq '[.report.findings[] | select(.class.broken)] | length' "$RUNNER_TEMP/report.json")
+          echo "broken findings: $n, exit $rc"
+          # Form (a): one warning annotation per broken finding; file= is the anchor before its first '#'.
+          jq -r '.report.findings[] | select(.class.broken)
+            | ("broken \(.anchor) (rule \(.class.broken.rule))\n\(.title)\nwhy: \(.first_paragraph)\nrecord: \(.record_path)\nreason: \(.reasons | join("; "))") as $m
+            | (.anchor | split("#")[0] | gsub("%";"%25") | gsub("\r";"%0D") | gsub("\n";"%0A") | gsub(":";"%3A") | gsub(",";"%2C")) as $f
+            | "::warning file=\($f)::\($m | gsub("%";"%25") | gsub("\r";"%0D") | gsub("\n";"%0A"))"' "$RUNNER_TEMP/report.json"
+          exit "$rc"

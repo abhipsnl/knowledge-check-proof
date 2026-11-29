@@ -1,0 +1,60 @@
+name: docbrain status
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+    branches: [case/q6-c]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: docbrain-status-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  check:
+    name: docbrain status
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: docbrain status
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Prototype for T0b of the #995 plan, not the real job: judges the change with the public 1.6.7 CLI.
+          flags=()
+          VERSION=1.6.7
+          SHA256=0da2576c57f6dff47bfc38571199cd5db6cd256b1c796cd7e3a160b59914e954
+          bin="$RUNNER_TEMP/bin"; mkdir -p "$bin"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$bin/docbrain" "https://github.com/docbrain-ai/docbrain/releases/download/v$VERSION/docbrain-linux-amd64"
+          echo "$SHA256  $bin/docbrain" | sha256sum -c --quiet -
+          chmod +x "$bin/docbrain"
+          w="$RUNNER_TEMP/w"; git init -q "$w"; cd "$w"
+          git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "+refs/heads/$BASE_REF:refs/t" "$HEAD_SHA"
+          T=$(git rev-parse refs/t)
+          if ! tree=$(git merge-tree --write-tree --no-messages "$T" "$HEAD_SHA"); then echo "the change conflicts with $BASE_REF"; exit 3; fi
+          M=$(git -c user.name=docbrain -c user.email=docbrain@invalid commit-tree -p "$T" -p "$HEAD_SHA" -m merge "$tree")
+          echo "T=$T H=$HEAD_SHA M=$M"
+          rc=0
+          "$bin/docbrain" status --base "$T" "$M" ${flags[@]+"${flags[@]}"} --json > "$RUNNER_TEMP/report.json" || rc=$?
+          "$bin/docbrain" status --base "$T" "$M" || true
+          case $rc in 0|2|3) ;; *) rc=3 ;; esac
+          n=$(jq '[.report.findings[] | select(.class.broken)] | length' "$RUNNER_TEMP/report.json")
+          echo "broken findings: $n, exit $rc"
+          body="$RUNNER_TEMP/body.md"; : > "$body"
+          if [ "$n" -gt 0 ]; then
+            jq -r --argjson n "$n" '"<!-- docbrain-status -->\n### docbrain status: \($n) broken record\(if $n > 1 then "s" else "" end)\n\nThis change breaks what a record in `.knowledge/` says must hold. The check stays green: findings warn by default.\n",
+              (.report.findings[] | select(.class.broken)
+                | "````text\nbroken \(.anchor) (rule \(.class.broken.rule))\n\(.title)\nwhy: \(.first_paragraph)\nrecord: \(.record_path)\nreason: \(.reasons | join("; "))\n````\n")' "$RUNNER_TEMP/report.json" > "$body"
+          fi
+          # Form (c): one comment, found by marker and author, edited in place, deleted when the findings are gone.
+          cid=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- docbrain-status -->"))) | .id' | head -n1)
+          if [ -s "$body" ]; then
+            if [ -n "$cid" ]; then gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$cid" -F "body=@$body" --jq .html_url
+            else gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F "body=@$body" --jq .html_url; fi
+          elif [ -n "$cid" ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$cid"; echo "comment $cid deleted"; fi
+          exit "$rc"
